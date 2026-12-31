@@ -2,38 +2,122 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 
-const PORT = 3000;
+const HOST = '127.0.0.1';
+const PORT = Number.parseInt(process.env.PORT || '3000', 10);
+const ROOT_DIR = path.resolve(__dirname);
+
+// Strict allowlist of public static assets safe to serve in local development
+const ALLOWED_FILES = new Set([
+  'index.html',
+  'style.css',
+  'app.js',
+  'google_sheets_tracker.html'
+]);
+
 const MIME_TYPES = {
-  '.html': 'text/html',
-  '.css': 'text/css',
-  '.js': 'text/javascript',
-  '.json': 'application/json',
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.svg': 'image/svg+xml'
 };
 
-const server = http.createServer((req, res) => {
-  let filePath = path.join(__dirname, req.url === '/' ? 'index.html' : req.url.split('?')[0]);
-  const extname = String(path.extname(filePath)).toLowerCase();
-  const contentType = MIME_TYPES[extname] || 'application/octet-stream';
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'strict-origin-when-cross-origin',
+  'X-Frame-Options': 'SAMEORIGIN',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=()'
+};
 
-  fs.readFile(filePath, (error, content) => {
-    if (error) {
-      if (error.code === 'ENOENT') {
-        res.writeHead(404, { 'Content-Type': 'text/html' });
-        res.end('<h1>404 Not Found</h1>', 'utf-8');
-      } else {
-        res.writeHead(500);
-        res.end(`Server Error: ${error.code}`, 'utf-8');
-      }
-    } else {
-      res.writeHead(200, { 'Content-Type': contentType });
-      res.end(content, 'utf-8');
+function sendText(res, statusCode, message) {
+  res.writeHead(statusCode, {
+    ...SECURITY_HEADERS,
+    'Content-Type': 'text/plain; charset=utf-8'
+  });
+  res.end(message);
+}
+
+const server = http.createServer((req, res) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    res.setHeader('Allow', 'GET, HEAD');
+    return sendText(res, 405, 'Method Not Allowed');
+  }
+
+  let rawPath;
+  try {
+    const parsedUrl = new URL(req.url || '/', `http://${HOST}:${PORT}`);
+    rawPath = decodeURIComponent(parsedUrl.pathname);
+  } catch {
+    return sendText(res, 400, 'Bad Request');
+  }
+
+  // Reject null bytes, backslashes, or any path traversal attempt
+  if (rawPath.includes('\0') || rawPath.includes('\\')) {
+    return sendText(res, 400, 'Bad Request');
+  }
+
+  const relativePath = rawPath === '/' ? 'index.html' : rawPath.replace(/^\/+/, '');
+  const normalized = path.posix.normalize(relativePath);
+
+  // Block hidden files (dotfiles), parent escapes, and anything outside the allowlist
+  if (
+    normalized.startsWith('..') ||
+    normalized.startsWith('.') ||
+    normalized.includes('/.') ||
+    !ALLOWED_FILES.has(normalized)
+  ) {
+    return sendText(res, 404, 'Not Found');
+  }
+
+  const targetPath = path.resolve(ROOT_DIR, normalized);
+  const relativeCheck = path.relative(ROOT_DIR, targetPath);
+  if (relativeCheck.startsWith('..') || path.isAbsolute(relativeCheck)) {
+    return sendText(res, 403, 'Forbidden');
+  }
+
+  fs.realpath(targetPath, (realErr, resolvedPath) => {
+    if (realErr) {
+      return sendText(res, realErr.code === 'ENOENT' ? 404 : 500, realErr.code === 'ENOENT' ? 'Not Found' : 'Internal Server Error');
     }
+
+    const realRelative = path.relative(ROOT_DIR, resolvedPath);
+    if (realRelative.startsWith('..') || path.isAbsolute(realRelative)) {
+      return sendText(res, 403, 'Forbidden');
+    }
+
+    fs.stat(resolvedPath, (statErr, stats) => {
+      if (statErr || !stats.isFile()) {
+        return sendText(res, 404, 'Not Found');
+      }
+
+      const extname = path.extname(resolvedPath).toLowerCase();
+      const contentType = MIME_TYPES[extname] || 'application/octet-stream';
+
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        'Content-Type': contentType,
+        'Content-Length': stats.size
+      });
+
+      if (req.method === 'HEAD') {
+        return res.end();
+      }
+
+      const stream = fs.createReadStream(resolvedPath);
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          sendText(res, 500, 'Internal Server Error');
+        } else {
+          res.destroy();
+        }
+      });
+      stream.pipe(res);
+    });
   });
 });
 
-server.listen(PORT, () => {
-  console.log(`Habit OS server running at http://localhost:${PORT}/`);
+server.listen(PORT, HOST, () => {
+  console.log(`MYDAY local dev server running at http://${HOST}:${PORT}/`);
 });

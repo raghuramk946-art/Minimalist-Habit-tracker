@@ -338,7 +338,7 @@
           <input type="hidden" id="habitEditId" value="">
           <div class="form-group">
             <label for="habitNameInput">Habit Name</label>
-            <input type="text" id="habitNameInput" class="form-input" placeholder="e.g. Read 20 pages" required autofocus>
+            <input type="text" id="habitNameInput" class="form-input" placeholder="e.g. Read 20 pages" maxlength="120" required autofocus>
           </div>
           <div class="form-row">
             <div class="form-group">
@@ -561,7 +561,7 @@
             <label for="authFullNameInput">Full Name</label>
             <div class="input-with-icon">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path><circle cx="12" cy="7" r="4"></circle></svg>
-              <input type="text" id="authFullNameInput" class="styled-input-saas" placeholder="Alex Morgan" autocomplete="name">
+              <input type="text" id="authFullNameInput" class="styled-input-saas" placeholder="Alex Morgan" maxlength="100" autocomplete="name">
             </div>
           </div>
 
@@ -665,7 +665,7 @@
         <form id="profileEditForm" style="margin-top: 1.25rem;">
           <div class="form-group">
             <label for="editDisplayNameInput">Display Name</label>
-            <input type="text" id="editDisplayNameInput" class="styled-input-saas" placeholder="Your Name">
+            <input type="text" id="editDisplayNameInput" class="styled-input-saas" placeholder="Your Name" maxlength="100">
           </div>
           <div class="form-group">
             <label>Account Email (Primary)</label>

@@ -84,7 +84,42 @@
   let currentAuthMode = 'signin'; // 'signin' or 'signup'
 
   const GUEST_STORAGE_KEY = 'notion_habit_os_guest';
-  const LOCAL_USERS_KEY = 'notion_habit_local_auth_users';
+  const LEGACY_LOCAL_AUTH_KEYS = ['notion_habit_local_auth_users', 'notion_habit_active_local_user'];
+  const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+  const MONTH_KEY_REGEX = /^\d{4}-(0?[0-9]|1[0-1])$/;
+  const SAFE_ID_REGEX = /^[A-Za-z0-9_-]{1,80}$/;
+
+  function cleanupLegacyInsecureAuthStorage() {
+    try {
+      LEGACY_LOCAL_AUTH_KEYS.forEach(k => localStorage.removeItem(k));
+    } catch (e) {}
+  }
+
+  function sanitizePlainText(val, maxLen, fallback = '') {
+    if (typeof val !== 'string') return fallback;
+    return val.trim().slice(0, maxLen);
+  }
+
+  function csvSafeCell(value) {
+    let str = String(value == null ? '' : value);
+    // Neutralize spreadsheet formula injection (=, +, -, @, tab, CR)
+    if (/^[=+\-@\t\r]/.test(str)) {
+      str = "'" + str;
+    }
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+
+  function isValidFirebaseConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return false;
+    if (typeof cfg.apiKey !== 'string' || !cfg.apiKey.trim()) return false;
+    if (typeof cfg.projectId !== 'string' || !/^[a-z0-9-]{4,30}$/.test(cfg.projectId.trim())) return false;
+    if (cfg.authDomain !== undefined && cfg.authDomain !== '') {
+      if (typeof cfg.authDomain !== 'string') return false;
+      const domain = cfg.authDomain.trim().toLowerCase();
+      if (!/^[a-z0-9.-]+\.(firebaseapp\.com|web\.app)$/.test(domain)) return false;
+    }
+    return true;
+  }
 
   function getActiveStorageKey() {
     if (currentUser && currentUser.uid) {
@@ -95,6 +130,7 @@
 
   // --- Initialization ---
   function init() {
+    cleanupLegacyInsecureAuthStorage();
     initCloudAndAuth();
     loadStateFromStorage();
     setupEventListeners();
@@ -662,16 +698,19 @@
       // Habit Name Cell
       const nameTd = document.createElement('td');
       nameTd.className = 'habit-name-cell';
+      const safeHabitName = escapeHtml(habit.name);
+      const safeHabitEmoji = escapeHtml(habit.emoji || '✨');
+      const safeHabitId = escapeHtml(habit.id);
       nameTd.innerHTML = `
-        <div class="habit-title-wrapper" title="${habit.name}">
-          <span class="habit-emoji">${habit.emoji || '✨'}</span>
-          <span class="habit-name-text">${escapeHtml(habit.name)}</span>
+        <div class="habit-title-wrapper" title="${safeHabitName}">
+          <span class="habit-emoji">${safeHabitEmoji}</span>
+          <span class="habit-name-text">${safeHabitName}</span>
         </div>
         <div class="habit-row-actions">
-          <button class="action-icon-btn edit-habit-btn" title="Edit Habit" data-id="${habit.id}">
+          <button class="action-icon-btn edit-habit-btn" title="Edit Habit" data-id="${safeHabitId}">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>
           </button>
-          <button class="action-icon-btn delete delete-habit-btn" title="Delete Habit" data-id="${habit.id}">
+          <button class="action-icon-btn delete delete-habit-btn" title="Delete Habit" data-id="${safeHabitId}">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
           </button>
         </div>
@@ -852,8 +891,10 @@
       const pct = goal > 0 ? Math.round((actual / goal) * 100) : 0;
 
       const tr = document.createElement('tr');
+      const safeName = escapeHtml(habit.name);
+      const safeEmoji = escapeHtml(habit.emoji || '✨');
       tr.innerHTML = `
-        <td class="td-habit-name" title="${habit.name}">${habit.emoji} ${escapeHtml(habit.name)}</td>
+        <td class="td-habit-name" title="${safeName}">${safeEmoji} ${safeName}</td>
         <td>${goal}</td>
         <td>${actual}</td>
         <td>${left}</td>
@@ -918,7 +959,7 @@
       item.innerHTML = `
         <div class="top-habit-rank-group">
           <span class="top-habit-rank">${idx + 1}</span>
-          <span class="top-habit-label">${habit.emoji} ${escapeHtml(habit.name)}</span>
+          <span class="top-habit-label">${escapeHtml(habit.emoji || '✨')} ${escapeHtml(habit.name)}</span>
         </div>
         <span class="top-habit-score-badge">${habit.pct}% (${habit.count}d)</span>
       `;
@@ -1305,9 +1346,9 @@
   function handleSaveHabit(e) {
     e.preventDefault();
     const editId = document.getElementById('habitEditId').value;
-    const name = document.getElementById('habitNameInput').value.trim();
-    const emoji = document.getElementById('habitEmojiInput').value.trim() || '✨';
-    const category = document.getElementById('habitCategoryInput').value;
+    const name = sanitizePlainText(document.getElementById('habitNameInput').value, 120);
+    const emoji = sanitizePlainText(document.getElementById('habitEmojiInput').value, 16, '✨') || '✨';
+    const category = sanitizePlainText(document.getElementById('habitCategoryInput').value, 60, 'Health') || 'Health';
     
     // Read selected days
     const targetDaysOfWeek = Array.from(document.querySelectorAll('#habitDaySelector .day-pill.active'))
@@ -1457,13 +1498,13 @@
       let actual = 0;
       let dayChecks = [];
       for (let d = 1; d <= daysCount; d++) {
-        const isChecked = !!(monthLog.habits[h.id] && monthLog.habits[h.id][day]);
+        const isChecked = !!(monthLog.habits[h.id] && monthLog.habits[h.id][d]);
         if (isChecked) actual++;
         dayChecks.push(isChecked ? '1' : '0');
       }
       const goal = h.targetDays || daysCount;
       const pct = goal > 0 ? Math.round((actual / goal) * 100) : 0;
-      csv += `"${h.emoji} ${h.name}","${h.category}",${goal},${actual},${pct}%,${dayChecks.join(',')}\n`;
+      csv += `${csvSafeCell(`${h.emoji || ''} ${h.name}`.trim())},${csvSafeCell(h.category)},${goal},${actual},${pct}%,${dayChecks.join(',')}\n`;
     });
 
     const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
@@ -1515,22 +1556,37 @@
       lastSynced: new Date().toISOString()
     };
 
-    // Sanitize Monthly Habits
+    // Sanitize Monthly Habits (guard against prototype pollution and enforce bounds)
     if (raw.monthlyHabits && typeof raw.monthlyHabits === 'object') {
-      Object.keys(raw.monthlyHabits).forEach(key => {
+      Object.keys(raw.monthlyHabits).slice(0, 240).forEach(key => {
+        if (FORBIDDEN_KEYS.has(key) || !MONTH_KEY_REGEX.test(key)) return;
         const list = raw.monthlyHabits[key];
         if (Array.isArray(list)) {
           cleanState.monthlyHabits[key] = list
-            .filter(h => h && h.name && !isLegacyDefaultHabit(h))
-            .map((h, i) => ({
-              id: String(h.id || 'h_' + (Date.now() + i)),
-              name: String(h.name || 'Habit ' + (i + 1)).trim(),
-              emoji: String(h.emoji || '✨').trim(),
-              category: String(h.category || 'General').trim(),
-              targetDays: typeof h.targetDays === 'number' && h.targetDays > 0 ? h.targetDays : 31,
-              targetDaysOfWeek: Array.isArray(h.targetDaysOfWeek) ? h.targetDaysOfWeek : undefined,
-              createdAt: h.createdAt || undefined
-            }));
+            .slice(0, 100)
+            .filter(h => h && typeof h === 'object' && h.name && !isLegacyDefaultHabit(h))
+            .map((h, i) => {
+              const rawId = String(h.id || '');
+              const safeId = SAFE_ID_REGEX.test(rawId) ? rawId : 'h_' + (Date.now() + i);
+              const safeTargetDays = typeof h.targetDays === 'number' && Number.isFinite(h.targetDays) && h.targetDays >= 0 && h.targetDays <= 31
+                ? Math.round(h.targetDays)
+                : 31;
+              const safeDaysOfWeek = Array.isArray(h.targetDaysOfWeek)
+                ? Array.from(new Set(h.targetDaysOfWeek.filter(d => Number.isInteger(d) && d >= 0 && d <= 6))).slice(0, 7)
+                : undefined;
+              const safeCreatedAt = typeof h.createdAt === 'string' && h.createdAt.length <= 40 && !isNaN(Date.parse(h.createdAt))
+                ? h.createdAt
+                : undefined;
+              return {
+                id: safeId,
+                name: sanitizePlainText(String(h.name), 120, 'Habit ' + (i + 1)) || ('Habit ' + (i + 1)),
+                emoji: sanitizePlainText(String(h.emoji || '✨'), 16, '✨') || '✨',
+                category: sanitizePlainText(String(h.category || 'General'), 60, 'General') || 'General',
+                targetDays: safeTargetDays,
+                targetDaysOfWeek: safeDaysOfWeek,
+                createdAt: safeCreatedAt
+              };
+            });
         }
       });
     }
@@ -1538,9 +1594,10 @@
     const currentKey = `${cleanState.year}-${cleanState.month}`;
     cleanState.habits = cleanState.monthlyHabits[currentKey] || [];
 
-    // Sanitize Logs
+    // Sanitize Logs (guard against prototype pollution and enforce bounds)
     if (raw.logs && typeof raw.logs === 'object') {
-      Object.keys(raw.logs).forEach(key => {
+      Object.keys(raw.logs).slice(0, 240).forEach(key => {
+        if (FORBIDDEN_KEYS.has(key) || !MONTH_KEY_REGEX.test(key)) return;
         const monthLog = raw.logs[key];
         if (monthLog && typeof monthLog === 'object') {
           cleanState.logs[key] = {
@@ -1553,12 +1610,15 @@
 
           // Sanitize habit checks
           if (monthLog.habits && typeof monthLog.habits === 'object') {
-            Object.keys(monthLog.habits).forEach(hId => {
+            Object.keys(monthLog.habits).slice(0, 100).forEach(hId => {
+              if (FORBIDDEN_KEYS.has(hId) || !SAFE_ID_REGEX.test(hId)) return;
               cleanState.logs[key].habits[hId] = {};
               if (monthLog.habits[hId] && typeof monthLog.habits[hId] === 'object') {
-                Object.keys(monthLog.habits[hId]).forEach(day => {
+                Object.keys(monthLog.habits[hId]).slice(0, 31).forEach(day => {
+                  const dayNum = Number(day);
+                  if (FORBIDDEN_KEYS.has(day) || !Number.isInteger(dayNum) || dayNum < 1 || dayNum > 31) return;
                   if (monthLog.habits[hId][day]) {
-                    cleanState.logs[key].habits[hId][day] = true;
+                    cleanState.logs[key].habits[hId][String(dayNum)] = true;
                   }
                 });
               }
@@ -1568,18 +1628,22 @@
           // Sanitize wellness
           if (monthLog.wellness && typeof monthLog.wellness === 'object') {
             if (monthLog.wellness.mood && typeof monthLog.wellness.mood === 'object') {
-              Object.keys(monthLog.wellness.mood).forEach(day => {
+              Object.keys(monthLog.wellness.mood).slice(0, 31).forEach(day => {
+                const dayNum = Number(day);
+                if (FORBIDDEN_KEYS.has(day) || !Number.isInteger(dayNum) || dayNum < 1 || dayNum > 31) return;
                 const score = parseInt(monthLog.wellness.mood[day], 10);
                 if (!isNaN(score) && score >= 1 && score <= 5) {
-                  cleanState.logs[key].wellness.mood[day] = score;
+                  cleanState.logs[key].wellness.mood[String(dayNum)] = score;
                 }
               });
             }
             if (monthLog.wellness.sleep && typeof monthLog.wellness.sleep === 'object') {
-              Object.keys(monthLog.wellness.sleep).forEach(day => {
+              Object.keys(monthLog.wellness.sleep).slice(0, 31).forEach(day => {
+                const dayNum = Number(day);
+                if (FORBIDDEN_KEYS.has(day) || !Number.isInteger(dayNum) || dayNum < 1 || dayNum > 31) return;
                 const hours = parseFloat(monthLog.wellness.sleep[day]);
                 if (!isNaN(hours) && hours >= 0 && hours <= 24) {
-                  cleanState.logs[key].wellness.sleep[day] = Math.round(hours * 10) / 10;
+                  cleanState.logs[key].wellness.sleep[String(dayNum)] = Math.round(hours * 10) / 10;
                 }
               });
             }
@@ -1926,10 +1990,23 @@
   function getFirebaseConfig() {
     try {
       const custom = localStorage.getItem('notion_habit_firebase_config');
-      if (custom) return JSON.parse(custom);
-    } catch (e) {}
+      if (custom) {
+        const parsed = JSON.parse(custom);
+        if (isValidFirebaseConfig(parsed)) {
+          return {
+            apiKey: parsed.apiKey.trim(),
+            authDomain: parsed.authDomain ? parsed.authDomain.trim() : `${parsed.projectId.trim()}.firebaseapp.com`,
+            projectId: parsed.projectId.trim()
+          };
+        }
+        // Discard tampered or invalid override
+        localStorage.removeItem('notion_habit_firebase_config');
+      }
+    } catch (e) {
+      try { localStorage.removeItem('notion_habit_firebase_config'); } catch (_) {}
+    }
 
-    // Live Firebase Project Configuration
+    // Public Firebase Web Client Configuration (protected by Firestore Security Rules & API key referrer restrictions)
     return {
       apiKey: "AIzaSyBJgHyWCi7WphbTr-osIIg5LlxJULoQsFc",
       authDomain: "myday-8a542.firebaseapp.com",
@@ -1959,27 +2036,23 @@
           }
         });
 
-        // Set session persistence by default
+        // Set persistent login by default (user can override via Remember Me checkbox)
         firebaseAuth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(() => {});
 
         // Listen for Authentication state changes
         firebaseAuth.onAuthStateChanged(handleAuthStateChange);
       } catch (err) {
-        console.warn('Firebase initialized in local multi-tenant mode:', err);
-        initLocalAuthFallback();
+        console.error('Firebase initialization failed; authentication disabled:', err);
+        firebaseAuth = null;
+        firestoreDb = null;
+        currentUser = null;
       }
     } else {
-      initLocalAuthFallback();
+      console.error('Firebase SDK unavailable; cloud authentication is disabled.');
+      firebaseAuth = null;
+      firestoreDb = null;
+      currentUser = null;
     }
-  }
-
-  function initLocalAuthFallback() {
-    try {
-      const activeUser = localStorage.getItem('notion_habit_active_local_user');
-      if (activeUser) {
-        currentUser = JSON.parse(activeUser);
-      }
-    } catch (e) {}
   }
 
   async function handleAuthStateChange(user) {
@@ -2085,9 +2158,10 @@
       if (firestoreDb && currentUser) {
         try {
           // Store under partitioned user path: users/{uid}/habits/workspace
+          const ownerName = sanitizePlainText(currentUser.displayName || currentUser.email.split('@')[0], 100, 'User') || 'User';
           await firestoreDb.collection('users').doc(currentUser.uid).collection('habits').doc('workspace').set({
             ownerEmail: currentUser.email,
-            ownerName: currentUser.displayName,
+            ownerName: ownerName,
             state: state,
             lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
           }, { merge: true });
@@ -2225,15 +2299,6 @@
     banner.classList.remove('hidden');
   }
 
-  function escapeHtml(str) {
-    if (!str) return '';
-    return String(str)
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;');
-  }
-
   function clearAuthAlert() {
     const banner = document.getElementById('authAlertBanner');
     if (!banner) return;
@@ -2362,91 +2427,65 @@
           const userCredential = await firebaseAuth.createUserWithEmailAndPassword(email, password);
           const user = userCredential.user;
 
+          const safeDisplayName = sanitizePlainText(fullName || email.split('@')[0], 100, 'User') || 'User';
+
           if (fullName) {
-            await user.updateProfile({ displayName: fullName });
+            await user.updateProfile({ displayName: safeDisplayName });
           }
 
-          // Initialize isolated Firestore document for new user
+          // Initialize isolated Firestore document for new user (use normalized user.email from Firebase Auth)
+          const normalizedEmail = user.email || email.toLowerCase();
           if (firestoreDb) {
             await firestoreDb.collection('users').doc(user.uid).collection('profile').doc('info').set({
-              displayName: fullName || email.split('@')[0],
-              email: email,
+              displayName: safeDisplayName,
+              email: normalizedEmail,
               createdAt: firebase.firestore.FieldValue.serverTimestamp()
             });
 
             await firestoreDb.collection('users').doc(user.uid).collection('habits').doc('workspace').set({
-              ownerEmail: email,
-              ownerName: fullName || email.split('@')[0],
+              ownerEmail: normalizedEmail,
+              ownerName: safeDisplayName,
               state: state,
               lastUpdated: firebase.firestore.FieldValue.serverTimestamp()
             });
           }
 
           closeSaasAuthModal();
-          showToast(`Welcome aboard, ${fullName || email}! 🚀 Your private cloud workspace is ready.`, 'success');
+          showToast(`Welcome aboard, ${safeDisplayName}! 🚀 Your private cloud workspace is ready.`, 'success');
         } else {
           await firebaseAuth.signInWithEmailAndPassword(email, password);
           closeSaasAuthModal();
           showToast(`Welcome back! ⚡ Workspace synced.`, 'success');
         }
       } else {
-        // Fallback local multi-user engine
-        handleLocalSaasAuth(email, password, fullName, currentAuthMode);
-        closeSaasAuthModal();
+        // Fail closed: Firebase Authentication is the only trusted auth provider
+        throw { code: 'auth/service-unavailable' };
       }
     } catch (err) {
-      console.error('Auth submit error:', err);
-      let msg = err.message || 'Authentication failed.';
+      console.error('Auth submit error:', err.code || 'unknown');
+      let msg = 'Authentication failed. Please check your connection and try again.';
       if (err.code === 'auth/wrong-password' || err.code === 'auth/user-not-found' || err.code === 'auth/invalid-credential') {
         msg = 'Incorrect email or password. Please try again.';
       } else if (err.code === 'auth/email-already-in-use') {
         msg = 'An account with this email already exists. Try signing in.';
       } else if (err.code === 'auth/weak-password') {
         msg = 'Password is too weak. Please use at least 8 characters.';
+      } else if (err.code === 'auth/invalid-email') {
+        msg = 'Please enter a valid email address.';
+      } else if (err.code === 'auth/too-many-requests') {
+        msg = 'Too many attempts. Please wait a few minutes before trying again.';
+      } else if (err.code === 'auth/network-request-failed') {
+        msg = 'Network error. Please check your internet connection and try again.';
+      } else if (err.code === 'auth/user-disabled') {
+        msg = 'This account has been disabled. Please contact support.';
+      } else if (err.code === 'auth/service-unavailable') {
+        msg = 'Authentication service is currently unavailable. Please check your connection and reload.';
       }
       showAuthAlert(msg);
     } finally {
       submitBtn.disabled = false;
       submitText.textContent = currentAuthMode === 'signup' ? 'Create Free Account' : 'Sign In to Account';
     }
-  }
-
-  function handleLocalSaasAuth(email, password, fullName, mode) {
-    let registry = {};
-    try {
-      registry = JSON.parse(localStorage.getItem(LOCAL_USERS_KEY) || '{}');
-    } catch (e) {}
-
-    const uid = 'u_' + btoa(email.toLowerCase()).replace(/=/g, '');
-    const displayName = fullName || email.split('@')[0];
-
-    if (mode === 'signup') {
-      registry[email.toLowerCase()] = { uid, email, displayName, password };
-      localStorage.setItem(LOCAL_USERS_KEY, JSON.stringify(registry));
-      currentUser = { uid, email, displayName };
-      localStorage.setItem('notion_habit_active_local_user', JSON.stringify(currentUser));
-      seedInitialState();
-      showToast(`Account created for ${displayName}! 🚀`, 'success');
-    } else {
-      const user = registry[email.toLowerCase()];
-      if (user && user.password === password) {
-        currentUser = { uid: user.uid, email: user.email, displayName: user.displayName };
-        localStorage.setItem('notion_habit_active_local_user', JSON.stringify(currentUser));
-        loadStateFromStorage();
-        showToast(`Welcome back, ${user.displayName}! ⚡`, 'success');
-      } else {
-        registry[email.toLowerCase()] = { uid, email, displayName, password };
-        localStorage.setItem(LOCAL_USERS_KEY, JSON.stringify(registry));
-        currentUser = { uid, email, displayName };
-        localStorage.setItem('notion_habit_active_local_user', JSON.stringify(currentUser));
-        seedInitialState();
-        showToast(`Logged in as ${displayName}! 🚀`, 'success');
-      }
-    }
-
-    updateAuthUi();
-    populateCalendarDropdowns();
-    renderApp();
   }
 
   let forgotPasswordCooldownTimer = null;
@@ -2548,18 +2587,34 @@
   async function handleSignOut() {
     closeAccountMenu();
     if (confirm('Log out of your MYDAY account?')) {
+      const prevUid = currentUser && currentUser.uid ? currentUser.uid : null;
+
+      if (cloudSyncTimeout) {
+        clearTimeout(cloudSyncTimeout);
+        cloudSyncTimeout = null;
+      }
+      if (cloudUnsubscribe) {
+        cloudUnsubscribe();
+        cloudUnsubscribe = null;
+      }
+
       try {
         if (firebaseAuth) {
           await firebaseAuth.signOut();
         }
       } catch (e) {}
 
+      // Clear departing user's cached local state & undo history for shared-device privacy
+      try {
+        if (prevUid) {
+          localStorage.removeItem(`notion_habit_os_user_${prevUid}`);
+        }
+        cleanupLegacyInsecureAuthStorage();
+      } catch (e) {}
+      undoStack.length = 0;
+      redoStack.length = 0;
+
       currentUser = null;
-      localStorage.removeItem('notion_habit_active_local_user');
-      if (cloudUnsubscribe) {
-        cloudUnsubscribe();
-        cloudUnsubscribe = null;
-      }
       seedInitialState();
       updateAuthUi();
       populateCalendarDropdowns();
@@ -2594,35 +2649,37 @@
 
   async function handleProfileUpdate(e) {
     e.preventDefault();
-    if (!currentUser) return;
+    if (!currentUser || !firebaseAuth || !firebaseAuth.currentUser) return;
 
-    const newName = document.getElementById('editDisplayNameInput').value.trim();
+    const newName = sanitizePlainText(document.getElementById('editDisplayNameInput').value, 100);
     if (!newName) {
       alert('Please enter a display name.');
       return;
     }
 
-    currentUser.displayName = newName;
     try {
-      localStorage.setItem('notion_habit_active_local_user', JSON.stringify(currentUser));
-    } catch (e) {}
-
-    if (firebaseAuth && firebaseAuth.currentUser) {
-      try {
-        await firebaseAuth.currentUser.updateProfile({ displayName: newName });
-        if (firestoreDb) {
-          await firestoreDb.collection('users').doc(currentUser.uid).collection('profile').doc('info').set({
-            displayName: newName
-          }, { merge: true });
+      await firebaseAuth.currentUser.updateProfile({ displayName: newName });
+      if (firestoreDb) {
+        const profileRef = firestoreDb.collection('users').doc(currentUser.uid).collection('profile').doc('info');
+        const profileSnap = await profileRef.get();
+        if (profileSnap.exists) {
+          await profileRef.update({ displayName: newName });
+        } else {
+          await profileRef.set({
+            displayName: newName,
+            email: firebaseAuth.currentUser.email,
+            createdAt: firebase.firestore.FieldValue.serverTimestamp()
+          });
         }
-      } catch (err) {
-        console.warn('Profile update Firestore sync:', err);
       }
+      currentUser.displayName = newName;
+      updateAuthUi();
+      closeProfileModal();
+      showToast('Profile updated successfully! ✨', 'success');
+    } catch (err) {
+      console.warn('Profile update failed:', err.code || 'unknown');
+      showToast('Could not update profile right now. Please try again.', 'error');
     }
-
-    updateAuthUi();
-    closeProfileModal();
-    showToast('Profile updated successfully! ✨', 'success');
   }
 
 
@@ -2655,15 +2712,15 @@
     const authDomain = document.getElementById('cfgAuthDomain').value.trim();
     const projectId = document.getElementById('cfgProjectId').value.trim();
 
-    if (!apiKey || !projectId) {
-      alert('Please provide at least an API Key and Project ID.');
+    const config = { apiKey, authDomain, projectId };
+    if (!isValidFirebaseConfig(config)) {
+      alert('Please provide a valid Firebase API Key, Project ID, and Auth Domain (*.firebaseapp.com or *.web.app).');
       return;
     }
 
-    const config = { apiKey, authDomain, projectId };
     localStorage.setItem('notion_habit_firebase_config', JSON.stringify(config));
     closeCloudConfigModal();
-    showToast('Database credentials saved! Reloading...', 'success');
+    showToast('Database configuration saved! Reloading...', 'success');
     setTimeout(() => window.location.reload(), 600);
   }
 

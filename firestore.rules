@@ -1,0 +1,233 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model — Minimalist Habit Tracker / MYDAY (myday-8a542)
+// ===============================================================
+//
+// Strictly private, single-tenant per-user workspace.
+// No public data, no shared data, no client-side admin operations,
+// and no client-writable subscription documents.
+//
+// Document: users/{uid}/profile/info
+//   Access: Owner only (get, create, update, delete). List DENIED.
+//   Fields (exact allowlist: ['displayName', 'email', 'createdAt']):
+//     - displayName: string (required, length 1..100, mutable on update)
+//     - email: string (required, length 1..254, must match request.auth.token.email, immutable)
+//     - createdAt: timestamp (required, must equal request.time on create, immutable)
+//
+// Document: users/{uid}/habits/workspace
+//   Access: Owner only (get, create, update, delete). List DENIED.
+//   Fields (exact allowlist: ['ownerEmail', 'ownerName', 'state', 'lastUpdated']):
+//     - ownerEmail: string (required, length 1..254, must match request.auth.token.email, immutable)
+//     - ownerName: string (required, length 1..100)
+//     - lastUpdated: timestamp (required, must equal request.time on create and update)
+//     - state: map (required)
+//         Allowed keys: ['version', 'year', 'month', 'habits', 'monthlyHabits', 'logs', 'theme', 'lastSynced']
+//         Required keys: ['year', 'month', 'habits', 'monthlyHabits', 'logs', 'theme']
+//         - year: int (2026..2100)
+//         - month: int (0..11)
+//         - theme: string ('dark' | 'light')
+//         - habits: list (size <= 100)
+//         - monthlyHabits: map (size <= 240)
+//         - logs: map (size <= 240)
+//         - version: int (optional, 1..10)
+//         - lastSynced: string (optional, size <= 40)
+//
+// Explicitly Denied Paths:
+//   - users/{uid} (no parent user document reads/writes/lists)
+//   - users/{uid}/subscription/{docId} (legacy path; server-managed only)
+//   - Collection listings on users, users/{uid}/profile, users/{uid}/habits
+//   - All other paths via root default-deny
+//
+// Note on Email Verification:
+//   These rules intentionally do NOT enforce request.auth.token.email_verified == true
+//   yet because the existing client does not require email verification prior to sign-in.
+//   Enforcing email verification is recommended as a future hardening step once the UI
+//   guides users through verification.
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    // Verify request comes from an authenticated Firebase Auth user
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    // Verify the authenticated user owns the path scoped by {uid}
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    // Verify the auth token contains a string email claim
+    function hasAuthEmail() {
+      return 'email' in request.auth.token &&
+        request.auth.token.email is string;
+    }
+
+    // Verify an email string is bounded and matches the authenticated token email
+    function matchesAuthEmail(email) {
+      return email is string &&
+        email.size() >= 1 &&
+        email.size() <= 254 &&
+        hasAuthEmail() &&
+        email == request.auth.token.email;
+    }
+
+    // Verify a value is a string within [minLen, maxLen] characters
+    function isValidString(val, minLen, maxLen) {
+      return val is string &&
+        val.size() >= minLen &&
+        val.size() <= maxLen;
+    }
+
+    // Verify a map contains all required keys
+    function hasRequiredFields(data, fields) {
+      return data.keys().hasAll(fields);
+    }
+
+    // Verify a map contains only explicitly allowed keys (prevents schema pollution)
+    function hasOnlyAllowedFields(data, fields) {
+      return data.keys().hasOnly(fields);
+    }
+
+    // Verify specified immutable fields are not modified on update
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    // Verify a list enforces a strict maximum item count
+    function isValidList(val, maxSize) {
+      return val is list && val.size() <= maxSize;
+    }
+
+    // Verify an optional integer field inside a nested map is within [minVal, maxVal]
+    function isValidOptionalInt(mapData, field, minVal, maxVal) {
+      return !(field in mapData) ||
+        (mapData[field] is int &&
+         mapData[field] >= minVal &&
+         mapData[field] <= maxVal);
+    }
+
+    // Verify an optional string field inside a nested map obeys maxLen
+    function isValidOptionalString(mapData, field, maxLen) {
+      return !(field in mapData) ||
+        (mapData[field] is string &&
+         mapData[field].size() <= maxLen);
+    }
+
+    // ===============================================================
+    // Domain Validators (invoked in BOTH create and update)
+    // ===============================================================
+
+    // Validate users/{uid}/profile/info schema and field constraints
+    function isValidProfile(data) {
+      let allowedFields = ['displayName', 'email', 'createdAt'];
+      return data is map &&
+        hasRequiredFields(data, allowedFields) &&
+        hasOnlyAllowedFields(data, allowedFields) &&
+        isValidString(data.displayName, 1, 100) &&
+        matchesAuthEmail(data.email) &&
+        data.createdAt is timestamp;
+    }
+
+    // Validate users/{uid}/habits/workspace nested state map
+    function isValidWorkspaceState(stateData) {
+      let requiredKeys = ['year', 'month', 'habits', 'monthlyHabits', 'logs', 'theme'];
+      let allowedKeys = ['version', 'year', 'month', 'habits', 'monthlyHabits', 'logs', 'theme', 'lastSynced'];
+      return stateData is map &&
+        hasRequiredFields(stateData, requiredKeys) &&
+        hasOnlyAllowedFields(stateData, allowedKeys) &&
+        stateData.year is int &&
+        stateData.year >= 2026 &&
+        stateData.year <= 2100 &&
+        stateData.month is int &&
+        stateData.month >= 0 &&
+        stateData.month <= 11 &&
+        stateData.theme is string &&
+        stateData.theme in ['dark', 'light'] &&
+        isValidList(stateData.habits, 100) &&
+        stateData.monthlyHabits is map &&
+        stateData.monthlyHabits.size() <= 240 &&
+        stateData.logs is map &&
+        stateData.logs.size() <= 240 &&
+        isValidOptionalInt(stateData, 'version', 1, 10) &&
+        isValidOptionalString(stateData, 'lastSynced', 40);
+    }
+
+    // Validate users/{uid}/habits/workspace schema, identity binding, and server timestamp
+    function isValidWorkspace(data) {
+      let requiredFields = ['ownerEmail', 'ownerName', 'state', 'lastUpdated'];
+      return data is map &&
+        hasRequiredFields(data, requiredFields) &&
+        hasOnlyAllowedFields(data, requiredFields) &&
+        matchesAuthEmail(data.ownerEmail) &&
+        isValidString(data.ownerName, 1, 100) &&
+        data.lastUpdated is timestamp &&
+        data.lastUpdated == request.time &&
+        isValidWorkspaceState(data.state);
+    }
+
+    // ===============================================================
+    // Collection & Document Rules
+    // ===============================================================
+
+    // Disallow reading, listing, or writing the parent users/{uid} document directly
+    match /users/{uid} {
+      allow get, list, create, update, delete: if false;
+
+      // Singleton user profile document: users/{uid}/profile/info
+      // Collection listing on users/{uid}/profile is explicitly denied.
+      match /profile/info {
+        allow get: if isOwner(uid);
+        allow list: if false;
+
+        allow create: if isOwner(uid) &&
+          isValidProfile(request.resource.data) &&
+          request.resource.data.createdAt == request.time;
+
+        allow update: if isOwner(uid) &&
+          isValidProfile(request.resource.data) &&
+          request.resource.data.diff(resource.data).affectedKeys().hasOnly(['displayName']) &&
+          areImmutableFieldsUnchanged(['email', 'createdAt']) &&
+          request.resource.data.email == resource.data.email &&
+          request.resource.data.createdAt == resource.data.createdAt;
+
+        allow delete: if isOwner(uid);
+      }
+
+      // Singleton user habit workspace document: users/{uid}/habits/workspace
+      // Collection listing on users/{uid}/habits is explicitly denied.
+      match /habits/workspace {
+        allow get: if isOwner(uid);
+        allow list: if false;
+
+        allow create: if isOwner(uid) &&
+          isValidWorkspace(request.resource.data);
+
+        allow update: if isOwner(uid) &&
+          isValidWorkspace(request.resource.data) &&
+          areImmutableFieldsUnchanged(['ownerEmail']) &&
+          request.resource.data.ownerEmail == resource.data.ownerEmail;
+
+        allow delete: if isOwner(uid);
+      }
+
+      // Explicitly deny legacy subscription documents referenced in google_sheets_tracker.html.
+      // Subscriptions must only be managed by trusted server-side code (Admin SDK).
+      match /subscription/{docId} {
+        allow read, write: if false;
+      }
+    }
+
+    // Default deny: block all other collections, documents, and operations.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
